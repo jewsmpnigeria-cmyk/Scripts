@@ -1,0 +1,471 @@
+-- GoldHub | game sucks and scriot sucks so not obfuscated ig wow
+local Aurora = loadstring(game:HttpGet("https://raw.githubusercontent.com/jewsmpnigeria-cmyk/Aurora-/refs/heads/main/Aurora"))()
+
+local Players = game:GetService("Players")
+local Workspace = game:GetService("Workspace")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local LocalPlayer = Players.LocalPlayer
+
+---------------------------------------------------------------------------
+-- REMOTES (timeout so a wrong game never hangs the executor)
+---------------------------------------------------------------------------
+local Remotes = ReplicatedStorage:WaitForChild("Remotes", 30)
+if not Remotes then
+    warn("[GoldHub] Remotes not found — wrong game?")
+    return
+end
+
+local DropRemote   = Remotes:WaitForChild("Drop", 10)
+local ActionRemote = Remotes:WaitForChild("Action", 10)
+local DataRemote   = Remotes:WaitForChild("Data", 10)
+local ShowRemote   = Remotes:FindFirstChild("Show")   -- may be nil
+
+---------------------------------------------------------------------------
+-- STATE
+---------------------------------------------------------------------------
+local State = {
+    AutoFarm        = false,
+    FarmInterval    = 8,     -- seconds between drop cycles
+    AutoSell        = false,
+    SellInterval    = 1,
+    SellMaxRarity   = 9,
+    SellKeepEquipped = true,
+    SellKeepLocked  = true,
+    SellLimit       = 50,
+    AutoBuyEgg      = false,
+    UpgradeBar      = false,
+    BonusTrain      = false,
+}
+
+local _lastFarm = 0
+local _lastLift = 0
+local _liftBubble = false
+
+---------------------------------------------------------------------------
+-- HELPERS
+---------------------------------------------------------------------------
+local function tryFireDropButton()
+    if type(getconnections) ~= "function" then return false end
+    local pg = LocalPlayer:FindFirstChild("PlayerGui")
+    if not pg then return false end
+
+    for _, gui in ipairs(pg:GetDescendants()) do
+        if (gui:IsA("TextButton") or gui:IsA("ImageButton")) and gui.Visible and gui.Active then
+            local name = gui.Name:lower()
+            if name == "drop" or name:find("drop", 1, true) then
+                local ok = pcall(function()
+                    for _, conn in ipairs(getconnections(gui.MouseButton1Click)) do
+                        if conn.Fire then conn:Fire() end
+                    end
+                end)
+                if ok then return true end
+            end
+        end
+    end
+    return false
+end
+
+local function computeDropPosition(rootPart)
+    if not rootPart then return nil end
+
+    local plotName = LocalPlayer:GetAttribute("Plot")
+    local plots = Workspace:FindFirstChild("Plots")
+    local plot = plotName and plots and plots:FindFirstChild(plotName)
+    local pen = plot and plot:FindFirstChild("Pen")
+
+    local look = Vector3.new(rootPart.CFrame.LookVector.X, 0, rootPart.CFrame.LookVector.Z)
+    local dir = (look.Magnitude > 0.1 and look.Unit) or Vector3.new(0, 0, -1)
+
+    if pen and pen:IsA("BasePart") then
+        local localPos = pen.CFrame:PointToObjectSpace(rootPart.Position + dir * 7)
+        if math.abs(localPos.X) < (pen.Size.X / 2 + 4)
+            and math.abs(localPos.Z) < (pen.Size.Z / 2 + 4) then
+            local away = (rootPart.Position - pen.Position) * Vector3.new(1, 0, 1)
+            dir = (away.Magnitude > 0.1 and away.Unit) or -dir
+        end
+    end
+
+    local target = rootPart.Position + dir * 7
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Include
+    local map = Workspace:FindFirstChild("Map")
+    if map then params.FilterDescendantsInstances = { map } end
+
+    local hit = Workspace:Raycast(target + Vector3.new(0, 6, 0), Vector3.new(0, -80, 0), params)
+    local y = (hit and hit.Position.Y) or (rootPart.Position.Y - 3)
+    return Vector3.new(target.X, y, target.Z)
+end
+
+---------------------------------------------------------------------------
+-- WINDOW
+---------------------------------------------------------------------------
+local Window = Aurora:CreateWindow({
+    Name = "GoldHub",
+    Subtitle = "Auto Farm • Sell • Eggs",
+    Icon = "hub",
+    Theme = "Gold",
+    Glass = 0.6,
+    Size = Vector2.new(520, 420),
+    ToggleKey = Enum.KeyCode.RightShift,
+})
+
+local FarmTab = Window:CreateTab("Auto Farm", "auto", "Drop pets and farm automatically")
+local SellTab = Window:CreateTab("Sell", "sell", "Sell your pets fast")
+local MiscTab = Window:CreateTab("Misc", "misc", "Eggs, upgrades, bonuses")
+
+---------------------------------------------------------------------------
+-- AUTO FARM TAB
+---------------------------------------------------------------------------
+local FarmSection = FarmTab:CreateSection("Auto Farm", "Drops pets on a loop")
+
+FarmSection:CreateToggle({
+    Name = "Auto Farm",
+    Description = "Automatically drops pets and repeats",
+    Default = false,
+    Flag = "AutoFarm",
+    Callback = function(on)
+        State.AutoFarm = on
+        if on then _lastFarm = 0 end
+        Window:Notify({
+            Title = "Auto Farm",
+            Content = on and "Started." or "Stopped.",
+            Icon = "auto",
+            Duration = 3,
+        })
+    end,
+})
+
+FarmSection:CreateSlider({
+    Name = "Farm Interval",
+    Description = "Seconds between each drop cycle",
+    Min = 3, Max = 30, Default = 8, Increment = 1, Suffix = "s",
+    Flag = "FarmInterval",
+    Callback = function(v) State.FarmInterval = v end,
+})
+
+---------------------------------------------------------------------------
+-- SELL TAB
+---------------------------------------------------------------------------
+local SellSection = SellTab:CreateSection("Sell", "Auto-sell settings")
+
+SellSection:CreateToggle({
+    Name = "Auto Sell",
+    Description = "Sells pets automatically in the background",
+    Default = false,
+    Flag = "AutoSell",
+    Callback = function(on) State.AutoSell = on end,
+})
+
+SellSection:CreateSlider({
+    Name = "Sell Interval",
+    Description = "Seconds between sell loops",
+    Min = 0.5, Max = 5, Default = 1, Increment = 0.5, Suffix = "s",
+    Flag = "SellInterval",
+    Callback = function(v) State.SellInterval = v end,
+})
+
+SellSection:CreateSlider({
+    Name = "Max Rarity",
+    Description = "Sell pets up to this rarity (higher = keep)",
+    Min = 1, Max = 10, Default = 9, Increment = 1,
+    Flag = "SellMaxRarity",
+    Callback = function(v) State.SellMaxRarity = v end,
+})
+
+SellSection:CreateToggle({
+    Name = "Keep Equipped",
+    Description = "Never sell equipped pets",
+    Default = true, Flag = "KeepEquipped",
+    Callback = function(on) State.SellKeepEquipped = on end,
+})
+
+SellSection:CreateToggle({
+    Name = "Keep Locked",
+    Description = "Never sell locked or favorited pets",
+    Default = true, Flag = "KeepLocked",
+    Callback = function(on) State.SellKeepLocked = on end,
+})
+
+SellSection:CreateButton({
+    Name = "Sell All Now",
+    Description = "Instantly sell eligible pets",
+    ButtonText = "Sell",
+    Primary = true,
+    Callback = function()
+        local ok, result = pcall(function()
+            return ActionRemote:InvokeServer("sellMany", getSellTargets())
+        end)
+        if ok and type(result) == "table" and type(result.pets) == "table" then
+            _petList = result.pets
+        end
+    end,
+})
+
+---------------------------------------------------------------------------
+-- MISC TAB
+---------------------------------------------------------------------------
+local MiscSection = MiscTab:CreateSection("Misc", "Eggs, upgrades, bonuses")
+
+MiscSection:CreateToggle({
+    Name = "Auto Buy Egg",
+    Description = "Buys an egg every second",
+    Default = false, Flag = "AutoBuyEgg",
+    Callback = function(on) State.AutoBuyEgg = on end,
+})
+
+MiscSection:CreateToggle({
+    Name = "Upgrade Bar",
+    Description = "Spams the buyBar action",
+    Default = false, Flag = "UpgradeBar",
+    Callback = function(on) State.UpgradeBar = on end,
+})
+
+MiscSection:CreateToggle({
+    Name = "Bonus Train",
+    Description = "Automatically pops lift bubbles",
+    Default = false, Flag = "BonusTrain",
+    Callback = function(on)
+        State.BonusTrain = on
+        _liftBubble = on
+    end,
+})
+
+---------------------------------------------------------------------------
+-- AUTO FARM LOOP
+---------------------------------------------------------------------------
+task.spawn(function()
+    while true do
+        task.wait(0.25)
+        if not State.AutoFarm then continue end
+
+        local char = LocalPlayer.Character
+        local root = char and char:FindFirstChild("HumanoidRootPart")
+        local hum  = char and char:FindFirstChildOfClass("Humanoid")
+        if not root or not hum or hum.FloorMaterial == Enum.Material.Air then
+            continue
+        end
+
+        if (os.clock() - _lastFarm) < State.FarmInterval then continue end
+
+        if not tryFireDropButton() then
+            local pos = computeDropPosition(root)
+            if pos then
+                local ok, result = pcall(function()
+                    return DropRemote:InvokeServer(1, pos)
+                end)
+                if ok and type(result) == "table" and ShowRemote then
+                    local ids = {}
+                    for _, pet in ipairs(result.pets or {}) do
+                        if pet.equipped and pet.id then
+                            table.insert(ids, pet.id)
+                        end
+                    end
+                    pcall(function() ShowRemote:FireServer("done", ids) end)
+                end
+            end
+        end
+
+        _lastFarm = os.clock()
+    end
+end)
+
+---------------------------------------------------------------------------
+-- UPGRADE BAR LOOP
+---------------------------------------------------------------------------
+task.spawn(function()
+    while true do
+        if not State.UpgradeBar then
+            task.wait(0.25)
+            continue
+        end
+        local ok, result = pcall(function()
+            return ActionRemote:InvokeServer("buyBar")
+        end)
+        if ok and result == true then
+            task.wait(0.35)
+        else
+            task.wait(0.35)
+        end
+    end
+end)
+
+---------------------------------------------------------------------------
+-- BONUS TRAIN (LiftBubble)
+---------------------------------------------------------------------------
+local function popBubble(gui)
+    if gui then pcall(function() gui:SetAttribute("Popped", true) end) end
+    task.spawn(function()
+        local ok, res = pcall(function()
+            return ActionRemote:InvokeServer("liftBubble")
+        end)
+        if ok and res then _lastLift = os.clock() end
+    end)
+end
+
+LocalPlayer:WaitForChild("PlayerGui").DescendantAdded:Connect(function(inst)
+    if _liftBubble and inst.Name == "LiftBubble" then
+        task.defer(function()
+            if _liftBubble then popBubble(inst) end
+        end)
+    end
+end)
+
+task.spawn(function()
+    while true do
+        task.wait(0.5)
+        if not _liftBubble then continue end
+
+        local pg = LocalPlayer:FindFirstChild("PlayerGui")
+        if pg then
+            for _, d in ipairs(pg:GetDescendants()) do
+                if d.Name == "LiftBubble" and (d:IsA("GuiButton") or d:IsA("Frame")) then
+                    popBubble(d)
+                end
+            end
+        end
+
+        if (os.clock() - _lastLift) >= 2 then
+            pcall(function() ActionRemote:InvokeServer("liftBubble") end)
+            _lastLift = os.clock()
+        end
+    end
+end)
+
+---------------------------------------------------------------------------
+-- AUTO BUY EGG LOOP
+---------------------------------------------------------------------------
+task.spawn(function()
+    while true do
+        if State.AutoBuyEgg then
+            pcall(function() ActionRemote:InvokeServer("buyEgg", nil) end)
+        end
+        task.wait(1)
+    end
+end)
+
+---------------------------------------------------------------------------
+-- PET TABLE DISCOVERY
+---------------------------------------------------------------------------
+local _petList = {}
+local _playerData = nil
+
+local function isPetArray(t)
+    if type(t) ~= "table" or #t == 0 then return false end
+    local first = t[1]
+    return type(first) == "table"
+        and first.id ~= nil
+        and (first.species ~= nil or first.rarity ~= nil or first.equipped ~= nil)
+end
+
+local function findPetTable()
+    if type(getgc) ~= "function" then return false end
+
+    for _, obj in ipairs(getgc(true)) do
+        if type(obj) == "table"
+            and rawget(obj, "cash") ~= nil
+            and rawget(obj, "bar") ~= nil
+            and type(obj.pets) == "table" then
+            _playerData = obj
+            _petList = obj.pets
+            return true
+        end
+    end
+
+    for _, obj in ipairs(getgc(true)) do
+        if isPetArray(obj) then
+            _petList = obj
+            return true
+        end
+    end
+
+    return #_petList > 0
+end
+
+DataRemote.OnClientEvent:Connect(function(data)
+    if type(data) == "table" then
+        if type(data.pets) == "table" then _petList = data.pets end
+        if rawget(data, "cash") ~= nil and rawget(data, "bar") ~= nil then
+            _playerData = data
+        end
+    end
+end)
+
+---------------------------------------------------------------------------
+-- SELL TARGETS
+---------------------------------------------------------------------------
+function getSellTargets()
+    if _playerData and type(_playerData.pets) == "table" then
+        _petList = _playerData.pets
+    elseif #_petList == 0 then
+        findPetTable()
+    end
+
+    local out = {}
+    for _, pet in ipairs(_petList) do
+        if type(pet) == "table" and pet.id ~= nil then
+            local skip = false
+            if State.SellKeepEquipped and pet.equipped == true then skip = true end
+            if State.SellKeepLocked and (pet.locked == true or pet.favorited == true) then skip = true end
+            if not skip then
+                local rarity = tonumber(pet.rarity)
+                if rarity == nil or rarity > State.SellMaxRarity then skip = true end
+            end
+            if not skip then
+                table.insert(out, tostring(pet.id))
+                if #out >= State.SellLimit then break end
+            end
+        end
+    end
+    return out
+end
+
+---------------------------------------------------------------------------
+-- SELL LOOP
+---------------------------------------------------------------------------
+task.spawn(function()
+    findPetTable()
+    while true do
+        if State.AutoSell then
+            local ids = getSellTargets()
+            if #ids > 0 then
+                local ok, result = pcall(function()
+                    return ActionRemote:InvokeServer("sellMany", ids)
+                end)
+                if ok and type(result) == "table" and type(result.pets) == "table" then
+                    _petList = result.pets
+                end
+            end
+        end
+        task.wait(State.SellInterval)
+    end
+end)
+
+---------------------------------------------------------------------------
+-- HOOKMETAMETHOD (restored from v98 — guarded)
+---------------------------------------------------------------------------
+if type(hookmetamethod) == "function" and type(getnamecallmethod) == "function" then
+    pcall(function()
+        local original
+        original = hookmetamethod(game, "__namecall", function(self, ...)
+            local method = getnamecallmethod()
+            if self == ActionRemote and (method == "InvokeServer" or method == "invokeServer") then
+                local args = { ... }
+                -- args captured for future use; do not alter call
+            end
+            return original(self, ...)
+        end)
+    end)
+end
+
+---------------------------------------------------------------------------
+-- STARTUP
+---------------------------------------------------------------------------
+Window:Notify({
+    Title = "GoldHub Loaded",
+    Content = "Press RightShift to toggle the menu.",
+    Icon = "sparkles",
+    Duration = 5,
+})
+
+print("[GoldHub] Loaded successfully.")
